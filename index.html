@@ -1,0 +1,866 @@
+  
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sprat + Cod – Trait categories → Functions → Services (Interactive Sankey)</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3-sankey@0.12.3/dist/d3-sankey.min.js"></script>
+
+  <style>
+    :root { --border:#e5e7eb; --muted:#6b7280; --bg:#fff; --fg:#111827; }
+    body { margin:0; font-family: system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; background:var(--bg); color:var(--fg); }
+    header {
+      display:flex; gap:12px; align-items:center;
+      padding:12px 16px; border-bottom:1px solid var(--border);
+      position:sticky; top:0; background:rgba(255,255,255,0.95); backdrop-filter: blur(6px);
+      z-index: 10;
+    }
+    .title { font-weight:650; }
+    select, button {
+      padding:8px 10px; border:1px solid #d1d5db; border-radius:10px;
+      background:#fff; font-size:14px;
+    }
+    button { cursor:pointer; }
+    button:hover { background:#f9fafb; }
+    #wrap { padding: 8px 16px 18px; }
+    svg { display:block; margin: 0 auto; }
+
+    .node rect { cursor:pointer; shape-rendering:crispEdges; transition: opacity 160ms ease, fill 160ms ease; }
+    .node text { pointer-events:none; font-size:11.5px; fill:#111827; transition: opacity 160ms ease, fill 160ms ease; }
+    .link { fill:none; stroke-opacity:0.40; }
+    .link:hover { stroke-opacity:0.70; }
+
+    /* Focus styling */
+    .faded { opacity: 0.10; transition: opacity 160ms ease; }
+    .dimmed { opacity: 0.25; transition: opacity 160ms ease; }
+    .focused { opacity: 1.0; transition: opacity 160ms ease; }
+
+    /* Inactive (no real links for selected species) */
+    .inactive rect { fill: #e5e7eb !important; }
+    .inactive text { fill: #9ca3af !important; }
+
+    /* Ghost links (layout only) */
+    .ghost-link { stroke-opacity: 0; pointer-events:none; }
+
+    /* Link legend */
+    #linkLegend{
+      display:flex;
+      gap:14px;
+      align-items:center;
+      flex-wrap:wrap;
+      margin: 8px auto 0;
+      max-width: 1600px;
+      color:#374151;
+      font-size:12px;
+    }
+    #linkLegend .item{ display:flex; align-items:center; gap:8px; padding:4px 8px; border:1px solid var(--border); border-radius:999px; background:#fff; }
+    #linkLegend .line{ display:inline-block; width:34px; height:0; border-top:4px solid currentColor; border-radius:3px; }
+  </style>
+</head>
+
+<body>
+<header>
+  <div>
+    <div class="title">BALM Cascade model mockup – Sprat (<em>Sprattus sprattus</em>) + Cod (<em>Gadus morhua</em>)</div>
+  </div>
+
+  <div style="display:flex; gap:10px; align-items:end; margin-left:auto;">
+    <div style="display:flex;flex-direction:column;gap:4px;min-width:320px">
+      <div style="font-size:12px;color:var(--muted)">Compare (tick species)</div>
+      <div id="multiSelect" style="position:relative">
+        <button id="multiBtn" type="button" style="width:100%;display:flex;justify-content:space-between;align-items:center">
+          <span id="multiBtnLabel">Select species…</span>
+          <span style="font-size:12px;color:var(--muted)">▾</span>
+        </button>
+        <div id="multiMenu" style="display:none;position:absolute;left:0;top:42px;z-index:50;background:#fff;border:1px solid #c6d6e2;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.08);padding:10px;max-height:360px;overflow:auto;width:460px">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+            <input id="speciesSearch" placeholder="Search species…" style="flex:1;padding:8px 10px;border:1px solid #c6d6e2;border-radius:10px"/>
+            <button id="clearSpeciesBtn" type="button">Clear</button>
+          </div>
+          <div id="speciesListUI" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+      </div>
+    </div>
+    <button id="resetBtn" title="Clear focus + reset species">Reset</button>
+  </div>
+</header>
+
+<div id="wrap">
+  <div id="linkLegend" aria-label="Link legend"></div>
+  <svg id="chart" role="img" aria-label="Interactive Sankey diagram"></svg>
+</div>
+
+<script>
+// -------------------------
+// Species list (keep simple)
+// -------------------------
+const speciesList = ["Sprat","Cod"];
+let selectedSpecies = new Set(["Sprat"]); // default
+
+const multiBtn = document.getElementById("multiBtn");
+const multiMenu = document.getElementById("multiMenu");
+const multiBtnLabel = document.getElementById("multiBtnLabel");
+const speciesListUI = document.getElementById("speciesListUI");
+const speciesSearch = document.getElementById("speciesSearch");
+const clearSpeciesBtn = document.getElementById("clearSpeciesBtn");
+
+const PB_BLUES   = ["#0075bf", "#14aae2", "#83d0f5"];
+const PB_GREENS  = ["#008e5c", "#00ab97", "#4eb051"];
+const PB_YELLOWS = ["#c7d64f"];
+// Species link colors for multi-select comparison
+const SPECIES_LINK_COLOR = {
+  "Sprat": "#008e5c", // PB green
+  "Cod":   "#0075bf"  // PB blue
+};
+
+
+const LINK_PX_BY_WEIGHT = new Map([[1, 2.5], [2, 5], [3, 7.5]]);
+
+function displayName(sp){
+  if(sp==="Sprat") return "Sprat (Sprattus sprattus)";
+  if(sp==="Cod") return "Cod (Gadus morhua)";
+  return sp;
+}
+
+function updateMultiBtnLabel(){
+  const arr = Array.from(selectedSpecies);
+  if(arr.length===0) multiBtnLabel.textContent = "Select species…";
+  else if(arr.length===1) multiBtnLabel.textContent = displayName(arr[0]);
+  else multiBtnLabel.textContent = `${arr.length} species selected`;
+}
+
+function renderLinkLegend(){
+  const el = document.getElementById("linkLegend");
+  if(!el) return;
+  const arr = Array.from(selectedSpecies);
+  if(arr.length<=1){
+    // keep subtle legend even for single species (optional): show selected species color
+    const sp = arr[0];
+    if(!sp){ el.style.display="none"; return; }
+    el.style.display="flex";
+    el.innerHTML = `
+      <div class="item" style="color:${SPECIES_LINK_COLOR[sp] || "#374151"}">
+        <span class="line" aria-hidden="true"></span>
+        <span>Links: ${displayName(sp)}</span>
+      </div>
+    `;
+    return;
+  }
+  el.style.display="flex";
+  el.innerHTML = arr.map(sp=>`
+    <div class="item" style="color:${SPECIES_LINK_COLOR[sp] || "#374151"}">
+      <span class="line" aria-hidden="true"></span>
+      <span>${displayName(sp)}</span>
+    </div>
+  `).join("");
+}
+
+function closeMenu(){ multiMenu.style.display="none"; }
+function openMenu(){ multiMenu.style.display="block"; speciesSearch.focus(); }
+
+multiBtn.addEventListener("click", (e)=>{
+  e.stopPropagation();
+  const open = (multiMenu.style.display==="block");
+  if(open) closeMenu(); else openMenu();
+});
+document.addEventListener("click", ()=> closeMenu());
+
+function renderSpeciesCheckboxes(filterText=""){
+  const ft = filterText.trim().toLowerCase();
+  speciesListUI.innerHTML = "";
+  speciesList
+    .filter(sp => !ft || sp.toLowerCase().includes(ft))
+    .forEach((sp)=>{
+      const row = document.createElement("label");
+      row.style.display="flex";
+      row.style.gap="8px";
+      row.style.alignItems="center";
+      row.style.padding="6px 6px";
+      row.style.borderRadius="10px";
+      row.style.cursor="pointer";
+      row.onmouseenter=()=>row.style.background="#f2f8fc";
+      row.onmouseleave=()=>row.style.background="transparent";
+
+      const cb = document.createElement("input");
+      cb.type="checkbox";
+      cb.checked = selectedSpecies.has(sp);
+      cb.addEventListener("change", ()=>{
+        if(cb.checked) selectedSpecies.add(sp); else selectedSpecies.delete(sp);
+        updateMultiBtnLabel();
+        selected.clear();
+        render();
+      });
+
+      const txt = document.createElement("div");
+      txt.textContent = displayName(sp);
+
+      row.appendChild(cb); row.appendChild(txt);
+      speciesListUI.appendChild(row);
+    });
+}
+
+speciesSearch.addEventListener("input", ()=> renderSpeciesCheckboxes(speciesSearch.value));
+clearSpeciesBtn.addEventListener("click", ()=>{
+  selectedSpecies.clear();
+  updateMultiBtnLabel();
+  renderSpeciesCheckboxes(speciesSearch.value);
+  selected.clear();
+  render();
+});
+
+updateMultiBtnLabel();
+renderSpeciesCheckboxes();
+
+// -------------------------
+// Trait groups & categories (35 total)
+// -------------------------
+const TRAIT_GROUPS = [
+  { trait:"Life span", cats:["1-10 yr","11-20 yr",">20 yr"] },
+  { trait:"Age at maturity", cats:["1-2","3-5",">5"] },
+  { trait:"Habitat", cats:["Demersal","Benthopelagic","Pelagic"] },
+  { trait:"Developmental mode (egg type)", cats:["Demersal adhere","Demersal mass_clump","Demersal scattered","Pelagic buoyant","Ovoviviparous/viviparous"] },
+  { trait:"Mean fecundity", cats:["1-5000","5001-50 000","50 001-500 000",">500 000"] },
+  { trait:"Caudal fin", cats:["Forked","Emarginated","Truncated","Rounded","Continuous"] },
+  { trait:"Length (mean cm)", cats:["10-20","21-30","31-40","41-50",">50"] },
+  { trait:"Bioturbation", cats:["Often/daily","Occasionally","No"] },
+  { trait:"Diet", cats:["Planktivorous","Piscivorous","Benthivorous","Generalist"] }
+];
+
+function catId(trait, cat){
+  // IMPORTANT: must be stable + unique
+  return `Trait::${trait}::${cat}`;
+}
+function catLabel(trait, cat){
+  return `${trait} ${cat}`;
+}
+
+// Flatten category nodes
+const TRAIT_CATS = [];
+TRAIT_GROUPS.forEach((g, gi)=>{
+  g.cats.forEach((c, ci)=>{
+    TRAIT_CATS.push({ trait:g.trait, cat:c, gi, ci });
+  });
+});
+
+// -------------------------
+// Functions & Services (same as baseline sprat)
+// -------------------------
+const FUNCTIONS = [
+  "Secondary production",
+  "Carbon stock",
+  "Carbon cycling",
+  "Other elemental cycling",
+  "Nutrient cycling",
+  "Decomposition",
+  "Habitat provisioning"
+];
+
+const SERVICES = [
+  "P1 Wild fish for human and domesticated animal nutrition",
+  "P4 Genetic materials from plants and animals",
+  "RM1 Nutrient regulation",
+  "RM2 Hazardous substance accumulation and transformation",
+  "RM3 Carbon sequestration",
+  "RM5 Pest and disease control",
+  "RM6 Dispersal",
+  "RM7 Maintenance of habitats and nursery populations",
+  "C1 Environment for recreation",
+  "C2 Environment for enjoyment of seascape",
+  "C3 Environment for science, education and traditional ecological knowledge",
+  "C4 Environment for maintenance of cultural and historical heritage",
+  "C5 Environment for spiritual experience",
+  "C6 Environment for inspiration",
+  "C7 Existence of habitats and species"
+];
+
+// -------------------------
+// Species category selections
+// -------------------------
+const speciesSelections = {
+  "Sprat": {
+    "Life span": "1-10 yr",
+    "Age at maturity": "1-2",
+    "Habitat": "Pelagic",
+    "Developmental mode (egg type)": "Pelagic buoyant",
+    "Mean fecundity": "5001-50 000",
+    "Caudal fin": "Forked",
+    "Length (mean cm)": "10-20",
+    "Bioturbation": null, // not provided for sprat
+    "Diet": "Planktivorous"
+  },
+  "Cod": {
+    "Life span": "11-20 yr",
+    "Age at maturity": "3-5",
+    "Habitat": "Benthopelagic",
+    "Developmental mode (egg type)": "Pelagic buoyant",
+    "Mean fecundity": "50 001-500 000",
+    "Caudal fin": "Truncated",
+    "Length (mean cm)": ">50",
+    "Bioturbation": "Often/daily",
+    "Diet": "Piscivorous"
+  }
+};
+
+// -------------------------
+// Sprat trait-category -> function weights from baseline (mapped)
+// -------------------------
+const sprat_t2f = {
+  "Age at maturity 1-2 yr": [{name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},{name:"Nutrient cycling",value:3},{name:"Decomposition",value:1}],
+  "Pelagic buoyant eggs": [{name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:2},{name:"Other elemental cycling",value:2},{name:"Nutrient cycling",value:2}],
+  "Fecundity 5001-50 000": [{name:"Secondary production",value:2},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:2},{name:"Other elemental cycling",value:2},{name:"Nutrient cycling",value:2},{name:"Decomposition",value:1}],
+  "Lifespan 1-10 yr": [{name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},{name:"Nutrient cycling",value:3},{name:"Decomposition",value:1},{name:"Habitat provisioning",value:1}],
+  "Forked caudal fin": [{name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:2},{name:"Other elemental cycling",value:2},{name:"Nutrient cycling",value:1},{name:"Habitat provisioning",value:1}],
+  "Length 10-20cm": [{name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},{name:"Nutrient cycling",value:3},{name:"Decomposition",value:2},{name:"Habitat provisioning",value:1}],
+  "Diet planktivorous": [{name:"Secondary production",value:2},{name:"Carbon stock",value:2},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},{name:"Nutrient cycling",value:3},{name:"Decomposition",value:3},{name:"Habitat provisioning",value:1}],
+  "Habitat pelagic": [{name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},{name:"Nutrient cycling",value:1},{name:"Decomposition",value:2},{name:"Habitat provisioning",value:1}]
+};
+
+function spratKeyForTraitCat(trait, cat){
+  // Map category to the exact keys used above
+  if(trait==="Life span" && cat==="1-10 yr") return "Lifespan 1-10 yr";
+  if(trait==="Age at maturity" && cat==="1-2") return "Age at maturity 1-2 yr";
+  if(trait==="Habitat" && cat==="Pelagic") return "Habitat pelagic";
+  if(trait==="Developmental mode (egg type)" && cat==="Pelagic buoyant") return "Pelagic buoyant eggs";
+  if(trait==="Mean fecundity" && cat==="5001-50 000") return "Fecundity 5001-50 000";
+  if(trait==="Caudal fin" && cat==="Forked") return "Forked caudal fin";
+  if(trait==="Length (mean cm)" && cat==="10-20") return "Length 10-20cm";
+  if(trait==="Diet" && cat==="Planktivorous") return "Diet planktivorous";
+  return null;
+}
+
+// -------------------------
+// Function -> Service mapping from baseline sprat (with overrides)
+// -------------------------
+const f2s = {
+  "Secondary production": [
+    "P1 Wild fish for human and domesticated animal nutrition",
+    "P4 Genetic materials from plants and animals",
+    "C3 Environment for science, education and traditional ecological knowledge",
+    "C7 Existence of habitats and species"
+  ],
+  "Carbon stock": [
+    "RM3 Carbon sequestration",
+    "C7 Existence of habitats and species"
+  ],
+  "Carbon cycling": [
+    "RM3 Carbon sequestration",
+    "RM1 Nutrient regulation",
+    "C7 Existence of habitats and species"
+  ],
+  "Other elemental cycling": [
+    "RM1 Nutrient regulation",
+    "RM2 Hazardous substance accumulation and transformation",
+    "C7 Existence of habitats and species"
+  ],
+  "Nutrient cycling": [
+    "RM1 Nutrient regulation",
+    "RM2 Hazardous substance accumulation and transformation",
+    "RM7 Maintenance of habitats and nursery populations",
+    "C7 Existence of habitats and species"
+  ],
+  "Decomposition": [
+    "RM1 Nutrient regulation",
+    "RM2 Hazardous substance accumulation and transformation",
+    "C7 Existence of habitats and species"
+  ],
+  "Habitat provisioning": [
+    "RM6 Dispersal",
+    "RM7 Maintenance of habitats and nursery populations",
+    "RM5 Pest and disease control",
+    "C1 Environment for recreation",
+    "C2 Environment for enjoyment of seascape",
+    "C4 Environment for maintenance of cultural and historical heritage",
+    "C5 Environment for spiritual experience",
+    "C6 Environment for inspiration",
+    "C7 Existence of habitats and species"
+  ]
+};
+
+const s2f = {
+  "C7 Existence of habitats and species": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},
+    {name:"Nutrient cycling",value:3},{name:"Decomposition",value:3},{name:"Habitat provisioning",value:3}
+  ],
+  "C6 Environment for inspiration": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Habitat provisioning",value:1}
+  ],
+  "C5 Environment for spiritual experience": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Habitat provisioning",value:1}
+  ],
+  "C4 Environment for maintenance of cultural and historical heritage": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Habitat provisioning",value:1}
+  ],
+  "C3 Environment for science, education and traditional ecological knowledge": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},
+    {name:"Nutrient cycling",value:3},{name:"Decomposition",value:3},{name:"Habitat provisioning",value:3}
+  ],
+  "C2 Environment for enjoyment of seascape": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Habitat provisioning",value:1}
+  ],
+  "C1 Environment for recreation": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Habitat provisioning",value:1}
+  ],
+  "RM7 Maintenance of habitats and nursery populations": [
+    {name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Habitat provisioning",value:1}
+  ],
+  "RM6 Dispersal": [
+    {name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1}
+  ],
+  "RM5 Pest and disease control": [
+    {name:"Secondary production",value:1},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1}
+  ],
+  "RM3 Carbon sequestration": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3},{name:"Carbon cycling",value:3},{name:"Decomposition",value:1}
+  ],
+  "RM2 Hazardous substance accumulation and transformation": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:3},
+    {name:"Nutrient cycling",value:1},{name:"Decomposition",value:1}
+  ],
+  "RM1 Nutrient regulation": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:1},{name:"Carbon cycling",value:1},{name:"Other elemental cycling",value:1},
+    {name:"Nutrient cycling",value:3},{name:"Decomposition",value:1}
+  ],
+  "P4 Genetic materials from plants and animals": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3}
+  ],
+  "P1 Wild fish for human and domesticated animal nutrition": [
+    {name:"Secondary production",value:3},{name:"Carbon stock",value:3},{name:"Carbon cycling",value:3},{name:"Other elemental cycling",value:3},
+    {name:"Nutrient cycling",value:3},{name:"Decomposition",value:1}
+  ]
+};
+
+function buildFunctionServiceLinks(baseValue=1){
+  const links = [];
+  Object.entries(f2s).forEach(([f, ss])=>{
+    ss.forEach(s=>{
+      links.push({ source:`Function::${f}`, target:`Service::${s}`, value: baseValue, ghost:false });
+    });
+  });
+  // Apply overrides
+  const linkMap = new Map();
+  for (const l of links) linkMap.set(`${l.source}→${l.target}`, l);
+  Object.entries(s2f).forEach(([service, fs])=>{
+    fs.forEach(f=>{
+      const src = `Function::${f.name}`;
+      const tgt = `Service::${service}`;
+      linkMap.set(`${src}→${tgt}`, { source:src, target:tgt, value: f.value, ghost:false });
+    });
+  });
+  return Array.from(linkMap.values());
+}
+
+// -------------------------
+// Graph builder per species
+// -------------------------
+function nodesAll(){
+  const nodes = [];
+  TRAIT_CATS.forEach((tc, i)=>{
+    nodes.push({
+      id: catId(tc.trait, tc.cat),
+      name: catLabel(tc.trait, tc.cat),
+      layer: "Trait",
+      trait: tc.trait,
+      cat: tc.cat,
+      color: PB_GREENS[i % PB_GREENS.length]
+    });
+  });
+  FUNCTIONS.forEach((f)=> nodes.push({ id:`Function::${f}`, name:f, layer:"Function", color: PB_YELLOWS[0] }));
+  SERVICES.forEach((s,i)=> nodes.push({ id:`Service::${s}`, name:s, layer:"Service", color: PB_BLUES[i % PB_BLUES.length] }));
+  return nodes;
+}
+
+function spratLinks(){
+  const links = [];
+  // TraitCat -> Function
+  const sel = speciesSelections["Sprat"];
+  Object.entries(sel).forEach(([trait, cat])=>{
+    if(!cat) return;
+    const key = spratKeyForTraitCat(trait, cat);
+    if(!key) return;
+    const fs = sprat_t2f[key] || [];
+    fs.forEach(f=>{
+      links.push({ source: catId(trait, cat), target:`Function::${f.name}`, value:f.value, ghost:false });
+    });
+  });
+  // Function -> Service
+  links.push(...buildFunctionServiceLinks(1));
+  return links;
+}
+
+function codLinks(){
+  const links = [];
+  const sel = speciesSelections["Cod"];
+  Object.entries(sel).forEach(([trait, cat])=>{
+    if(!cat) return;
+    FUNCTIONS.forEach(fn=>{
+      links.push({ source: catId(trait, cat), target:`Function::${fn}`, value:2, ghost:false });
+    });
+  });
+  // Function->Service, all value 2 (no overrides requested)
+  const base = [];
+  Object.entries(f2s).forEach(([f, ss])=>{
+    ss.forEach(s=>{
+      base.push({ source:`Function::${f}`, target:`Service::${s}`, value:2, ghost:false });
+    });
+  });
+  links.push(...base);
+  return links;
+}
+
+function filterConnected(nodes, links){
+  const used = new Set();
+  links.forEach(l=>{ used.add(l.source); used.add(l.target); });
+  return nodes.filter(n => n.layer!=="Trait" || used.has(n.id));
+}
+
+function mergeLinks(linkLists){
+  // Merge by source->target, keep max value (all values are 1..3)
+  const map = new Map();
+  linkLists.flat().forEach(l=>{
+    const key = `${l.source}→${l.target}`;
+    const v = Math.max(1, Math.min(3, Number(l.value)||1));
+    const prev = map.get(key);
+    if(!prev || v > prev.value) map.set(key, {...l, value:v, ghost:false});
+  });
+  return Array.from(map.values());
+}
+
+function graphForSelectedSpecies(speciesArr){
+  const nodes = nodesAll();
+  const list = (speciesArr && speciesArr.length) ? speciesArr : ["Sprat"];
+  const linksBySpecies = list.map(sp => {
+    if(sp==="Sprat") return spratLinks();
+    if(sp==="Cod") return codLinks();
+    return spratLinks();
+  });
+  const links = mergeLinks(linksBySpecies);
+  const nodesFiltered = filterConnected(nodes, links);
+  return { nodes: nodesFiltered, links };
+}
+
+// Compatibility: graphForSpecies now just a single-species wrapper
+function graphForSpecies(name){
+  return graphForSelectedSpecies([name]);
+}
+
+// -------------------------
+// Rendering + Focus (from baseline)
+// -------------------------
+const svg = d3.select("#chart");
+const margin = {top:20,right:20,bottom:20,left:20};
+
+let selected = new Set();
+let drawn = { nodes: [], links: [], nodeSel: null, linkSel: null };
+
+function computeSize(){
+  const wrap = document.getElementById("wrap").getBoundingClientRect();
+  const w = Math.max(980, Math.min(1600, wrap.width - 10));
+  const h = Math.max(680, Math.min(980, window.innerHeight - 160));
+  svg.attr("width", w).attr("height", h);
+  return {w,h};
+}
+
+function buildSankey(full){
+  const {w,h} = computeSize();
+
+  // Orders
+  const SERVICE_ORDER = new Map(SERVICES.map((name, i) => [name, i]));
+  const FUNCTION_ORDER = new Map(FUNCTIONS.map((name, i) => [name, i]));
+  // Trait order: by group then category index (keeps 35 in grouped blocks)
+  const TRAIT_ORDER = new Map(TRAIT_CATS.map((tc, i) => [catId(tc.trait, tc.cat), i]));
+
+  const sankey = d3.sankey()
+    .nodeId(d=>d.id)
+    .nodeWidth(14)
+    .nodePadding(8)
+    .nodeAlign(d3.sankeyJustify)
+    .nodeSort((a,b)=>{
+      if(a.layer!==b.layer) return null;
+      if(a.layer==='Trait') return (TRAIT_ORDER.get(a.id)??0) - (TRAIT_ORDER.get(b.id)??0);
+      if(a.layer==='Function') return (FUNCTION_ORDER.get(a.name)??0) - (FUNCTION_ORDER.get(b.name)??0);
+      if(a.layer==='Service') return (SERVICE_ORDER.get(a.name)??0) - (SERVICE_ORDER.get(b.name)??0);
+      return null;
+    })
+    .extent([[margin.left, margin.top],[w-margin.right, h-margin.bottom]]);
+
+  return sankey({
+    nodes: full.nodes.map(d=>({...d})),
+    links: full.links.map(d=>({...d}))
+  });
+}
+
+function nodeColor(d){
+  return d.color || (d.layer==="Trait" ? PB_GREENS[0] : (d.layer==="Function" ? PB_YELLOWS[0] : PB_BLUES[0]));
+}
+
+function applyFocus(){
+  if (!drawn.nodeSel || !drawn.linkSel) return;
+
+  if (selected.size === 0) {
+    drawn.nodeSel.classed("faded", false).classed("focused", true).classed("dimmed", false);
+    drawn.linkSel.classed("faded", false).classed("focused", true).classed("dimmed", false);
+    return;
+  }
+
+  const focusNodes = new Set(selected);
+  drawn.links.forEach(l => {
+    const s = l.source.id, t = l.target.id;
+    if (selected.has(s) || selected.has(t)) { focusNodes.add(s); focusNodes.add(t); }
+  });
+
+  drawn.nodeSel
+    .classed("focused", d => focusNodes.has(d.id))
+    .classed("faded", d => !focusNodes.has(d.id))
+    .classed("dimmed", d => focusNodes.has(d.id) && !selected.has(d.id));
+
+  drawn.linkSel
+    .classed("focused", d => focusNodes.has(d.source.id) && focusNodes.has(d.target.id) && (selected.has(d.source.id) || selected.has(d.target.id)))
+    .classed("dimmed", d => focusNodes.has(d.source.id) && focusNodes.has(d.target.id) && !(selected.has(d.source.id) || selected.has(d.target.id)))
+    .classed("faded", d => !(focusNodes.has(d.source.id) && focusNodes.has(d.target.id)));
+}
+
+// Grey out logic: inactive trait-category nodes (no REAL links for selected species set)
+function applyInactiveStyling(){
+  const active = new Set();
+
+  // Union of real links across selected species
+  const arr = Array.from(selectedSpecies);
+  arr.forEach(sp=>{
+    const g = graphForSpecies(sp);
+    g.links.forEach(l=>{
+      if(l.ghost) return;
+      // mark source trait-category nodes (and nodes touched by real links)
+      active.add(l.source);
+      active.add(l.target);
+    });
+  });
+
+  drawn.nodeSel.classed("inactive", d=>{
+    if(d.layer!=="Trait") return false;
+    return !active.has(d.id);
+  });
+}
+
+let __baseGraph = null;
+
+function renderBase(primarySpecies, selection){
+  const full = graphForSelectedSpecies(selection || [primarySpecies]);
+  const graph = buildSankey(full);
+
+  svg.selectAll("*").remove();
+
+  // Links
+  const selectionArr = (selection && selection.length) ? selection : [primarySpecies];
+  const multi = selectionArr.length > 1;
+
+  if (!multi) {
+    // Single-species view: keep baseline styling (color by source node palette)
+    const linkPath = svg.append("g")
+      .attr("fill","none")
+      .selectAll("path")
+      .data(graph.links)
+      .join("path")
+        .attr("class", d => `link focused ${d.ghost ? "ghost-link" : ""}`)
+        .attr("d", d3.sankeyLinkHorizontal())
+        .attr("stroke", d => {
+          const c = d3.color(nodeColor(d.source));
+          c.opacity = d.ghost ? 0 : 0.40;
+          return c;
+        })
+        .attr("stroke-width", d => d.ghost ? 0.1 : (LINK_PX_BY_WEIGHT.get(+d.value) ?? Math.max(1, d.width)));
+
+    linkPath.append("title")
+      .text(d => d.ghost ? "" : `${d.source.name} → ${d.target.name}
+Link strength: ${d.value}`);
+  } else {
+    // Multi-species view: draw per-species links in distinct solid colors (Sprat=green, Cod=blue)
+    const nodeById = new Map(graph.nodes.map(n => [n.id, n]));
+
+    const curve = (d)=>{
+      const x0 = d.source.x1, x1 = d.target.x0;
+      const y0 = (d.source.y0 + d.source.y1)/2;
+      const y1 = (d.target.y0 + d.target.y1)/2;
+      const xi = d3.interpolateNumber(x0, x1);
+      const x2 = xi(0.5);
+      return `M${x0},${y0} C${x2},${y0} ${x2},${y1} ${x1},${y1}`;
+    };
+
+    selectionArr.forEach((sp)=>{
+      const baseLinks = (sp==="Sprat") ? spratLinks()
+                      : (sp==="Cod")   ? codLinks()
+                      : spratLinks();
+
+      const overlayLinks = [];
+      baseLinks.forEach(l=>{
+        if(l.ghost) return;
+        const s = nodeById.get(l.source);
+        const t = nodeById.get(l.target);
+        if(!s || !t) return;
+        overlayLinks.push({source:s, target:t, value:l.value, _species:sp});
+      });
+
+      const sel = svg.append("g")
+        .attr("fill","none")
+        .selectAll("path")
+        .data(overlayLinks)
+        .join("path")
+          .attr("class","link focused species-link")
+          .attr("d", curve)
+          .attr("stroke", d => {
+            const c = d3.color(SPECIES_LINK_COLOR[d._species] || "#111827");
+            c.opacity = 0.78; // both species equally visible (your choice A)
+            return c;
+          })
+          .attr("stroke-width", d => LINK_PX_BY_WEIGHT.get(+d.value) ?? 2.5);
+
+      sel.append("title")
+        .text(d => `${d.source.name} → ${d.target.name}
+Species: ${d._species}
+Link strength: ${d.value}`);
+    });
+  }
+
+  // Nodes
+  const nodeG = svg.append("g")
+    .selectAll("g")
+    .data(graph.nodes)
+    .join("g")
+      .attr("class","node focused");
+
+  nodeG.append("rect")
+    .attr("x", d=>d.x0)
+    .attr("y", d=>d.y0)
+    .attr("width", d=>d.x1-d.x0)
+    .attr("height", d=>Math.max(1, d.y1-d.y0))
+    .attr("fill", d=>nodeColor(d))
+    .attr("stroke", "#000")
+    .attr("stroke-opacity", 0.15)
+    .on("click", (event, d) => {
+      const multi = event.shiftKey;
+      if (!multi) {
+        if (selected.size === 1 && selected.has(d.id)) selected.clear();
+        else { selected.clear(); selected.add(d.id); }
+      } else {
+        if (selected.has(d.id)) selected.delete(d.id);
+        else selected.add(d.id);
+      }
+      applyFocus();
+    });
+
+  nodeG.append("title")
+    .text(d=>{
+      if(d.layer==="Trait") return `${d.name}\n(Trait category)`;
+      return `${d.name}\n(${d.layer})`;
+    });
+
+  nodeG.append("text")
+    .attr("x", d => (d.x0 < (+svg.attr("width"))/2) ? (d.x1 + 6) : (d.x0 - 6))
+    .attr("y", d => (d.y0 + d.y1)/2)
+    .attr("dy", "0.35em")
+    .attr("text-anchor", d => (d.x0 < (+svg.attr("width"))/2) ? "start" : "end")
+    .text(d => d.name);
+
+  // Column headers
+  const layerCenters = d3.rollup(graph.nodes, v => d3.mean(v, d => (d.x0+d.x1)/2), d => d.layer);
+  const headers = svg.append("g").attr("font-size", 12).attr("fill", "#374151");
+  ["Trait","Function","Service"].forEach(layer=>{
+    const x = layerCenters.get(layer);
+    if(x==null) return;
+    headers.append("text")
+      .attr("x", x)
+      .attr("y", 12)
+      .attr("text-anchor", "middle")
+      .attr("font-weight", 700)
+      .text(layer);
+  });
+
+  drawn = {
+    nodes: graph.nodes,
+    links: graph.links,
+    nodeSel: svg.selectAll(".node"),
+    linkSel: svg.selectAll(".link")
+  };
+
+  applyInactiveStyling();
+  applyFocus();
+
+  __baseGraph = { nodes: graph.nodes };
+}
+
+function clearOverlayLinks(){ svg.selectAll(".overlay-link").remove(); }
+
+function drawOverlayLinks(primarySpecies){
+  clearOverlayLinks();
+  const arr = Array.from(selectedSpecies).filter(s=>s!==primarySpecies);
+  if(arr.length===0) return;
+  if(!__baseGraph) return;
+
+  const nodeById = new Map(__baseGraph.nodes.map(n=>[n.id, n]));
+  const curve = (d)=>{
+    const x0 = d.source.x1, x1 = d.target.x0;
+    const y0 = (d.source.y0 + d.source.y1)/2;
+    const y1 = (d.target.y0 + d.target.y1)/2;
+    const xi = d3.interpolateNumber(x0, x1);
+    const x2 = xi(0.5);
+    return `M${x0},${y0} C${x2},${y0} ${x2},${y1} ${x1},${y1}`;
+  };
+
+  arr.forEach((sp, idx)=>{
+    const g = graphForSpecies(sp);
+    const color = PB_BLUES[(idx+1) % PB_BLUES.length];
+    const overlayLinks = [];
+    g.links.forEach(l=>{
+      if(l.ghost) return;
+      const s = nodeById.get(l.source);
+      const t = nodeById.get(l.target);
+      if(!s || !t) return;
+      overlayLinks.push({source:s, target:t, value:l.value, _species:sp, _color:color});
+    });
+
+    const sel = svg.append("g")
+      .attr("fill","none")
+      .selectAll("path")
+      .data(overlayLinks)
+      .join("path")
+        .attr("class","link focused overlay-link")
+        .attr("d", curve)
+        .attr("stroke", d => { const c = d3.color(d._color); c.opacity = 0.55; return c; })
+        .attr("stroke-width", d => LINK_PX_BY_WEIGHT.get(+d.value) ?? 2.5);
+
+    sel.append("title").text(d => `${d.source.name} → ${d.target.name}\nSpecies: ${d._species}\nLink strength: ${d.value}`);
+  });
+}
+
+function render(){
+  const arr = Array.from(selectedSpecies).sort((a,b)=>a.localeCompare(b));
+  const primary = arr[0] || "Sprat";
+  // Build a UNION layout so all trait-category nodes used by any selected species appear,
+  // but draw LINKS per-species in distinct colors (solid) for clear comparison.
+  renderBase(primary, arr);
+  renderLinkLegend();
+}
+
+
+document.getElementById("resetBtn").addEventListener("click", ()=>{
+  selected.clear();
+  selectedSpecies.clear();
+  selectedSpecies.add("Sprat");
+  updateMultiBtnLabel();
+  renderSpeciesCheckboxes(speciesSearch.value);
+  closeMenu();
+  render();
+});
+
+window.addEventListener("resize", ()=>render());
+render();
+</script>
+</body>
+</html>
